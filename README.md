@@ -2,6 +2,23 @@
 
 Lightweight Windows CLI tool for controlling **both CPU and NVIDIA dGPU** power profiles (`low`, `balance`, `performance`) on **AC and battery**, keeping workloads on the dedicated RTX GPU without disabling the integrated GPU.
 
+## Screenshots
+
+### Status Dashboard (`pwr status`)
+
+![pwr status](docs/screenshots/pwr-status.png)
+
+### Environment & Hardware Checks (`pwr check`)
+
+![pwr check](docs/screenshots/pwr-check.png)
+
+<details>
+<summary>Dry-Run Preview (<code>pwr performance --dry-run</code>)</summary>
+
+![pwr performance dry-run](docs/screenshots/pwr-performance-dry-run.png)
+
+</details>
+
 ## Install
 
 ```powershell
