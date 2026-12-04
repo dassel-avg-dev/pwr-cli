@@ -1,10 +1,11 @@
 """CLI entry point for `pwr`."""
 
 import argparse
+from dataclasses import asdict
 import json
 import sys
 
-from pwr import __version__, gpu_apps, nvapi, powercfg, state
+from pwr import __version__, checks, gpu_apps, nvapi, powercfg, state
 from pwr.profiles import (
     ASPM_LABELS,
     BOOST_LABELS,
@@ -141,6 +142,21 @@ def _print_status(data: dict[str, object]) -> None:
         )
 
 
+def _print_checks(results: list[checks.CheckResult]) -> None:
+    for item in results:
+        kind = "required" if item.blocking else "optional"
+        print(f"[{item.status:<4}] {item.name:<20} ({kind}) {item.detail}")
+    failed = sum(1 for r in results if r.blocking and r.status == "FAIL")
+    warned = sum(1 for r in results if r.status == "WARN")
+    print("")
+    if failed:
+        print(f"Result: FAILED ({failed} blocking check(s) failed, {warned} warning(s)).")
+    elif warned:
+        print(f"Result: OK with {warned} warning(s).")
+    else:
+        print("Result: OK (all checks passed).")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -152,6 +168,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show current power and GPU status")
     p_status.add_argument("--json", action="store_true", help="Output status as JSON")
+
+    p_check = sub.add_parser("check", help="Check OS, Python, NVAPI, powercfg, and hardware compatibility")
+    p_check.add_argument("--json", action="store_true", help="Output check results as JSON")
 
     for prof in ("low", "balance", "performance"):
         p_prof = sub.add_parser(prof, help=f"Set both CPU and dGPU to '{prof}'")
@@ -187,6 +206,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cmd = args.command or "status"
+
+        if cmd == "check":
+            results = checks.run_checks()
+            has_failures = checks.has_blocking_failures(results)
+            if getattr(args, "json", False):
+                payload = {
+                    "ok": not has_failures,
+                    "checks": [asdict(r) for r in results],
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                _print_checks(results)
+            return 1 if has_failures else 0
+
+        checks.assert_supported_platform()
 
         if cmd == "status":
             data = _collect_status()
@@ -256,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("Restored baseline power and NVIDIA DRS settings.")
             return 0
 
-    except (powercfg.PowerCfgError, nvapi.NvApiError, FileNotFoundError, ValueError) as exc:
+    except (powercfg.PowerCfgError, nvapi.NvApiError, RuntimeError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
