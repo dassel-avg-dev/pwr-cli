@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "power-cli"
+version = "0.1.0"
+description = "CLI tool to control CPU and NVIDIA dGPU power profiles on AC and battery"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+pwr = "pwr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
