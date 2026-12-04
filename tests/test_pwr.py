@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from pwr import checks, cli, gpu_apps, nvapi, powercfg, state
+from pwr import checks, cli, gpu_apps, monitor, nvapi, powercfg, state, undervolt
 from pwr.profiles import OVERLAY_BALANCE, OVERLAY_LOW, OVERLAY_PERFORMANCE, TRACKED_DRS_IDS
 
 
@@ -288,3 +288,66 @@ class TestCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUndervoltAndMonitor(unittest.TestCase):
+    def test_build_pstates20_set_buffer(self) -> None:
+        import struct
+
+        buf = nvapi.build_pstates20_set_buffer(150, 400)
+        self.assertEqual(len(buf), 0x1C94)
+        ver, _ed, n_ps, n_clk, n_volt = struct.unpack_from("<5I", buf, 0)
+        self.assertEqual(ver, 0x1C94 | (1 << 16))
+        self.assertEqual((n_ps, n_clk, n_volt), (1, 2, 0))
+        dom0, _t0, ed0, d0, _mn0, _mx0 = struct.unpack_from("<3I3i", buf, 28)
+        dom1, _t1, ed1, d1, _mn1, _mx1 = struct.unpack_from("<3I3i", buf, 72)
+        self.assertEqual((dom0, ed0, d0), (0, 1, 150000))
+        self.assertEqual((dom1, ed1, d1), (4, 1, 400000))
+
+        with self.assertRaises(ValueError):
+            nvapi.build_pstates20_set_buffer(400, 0)
+        with self.assertRaises(ValueError):
+            nvapi.build_pstates20_set_buffer(0, 1500)
+
+    def test_undervolt_dry_run_and_admin_guard(self) -> None:
+        self.assertEqual(cli.main(["uv", "efficient", "--dry-run"]), 0)
+        self.assertEqual(cli.main(["uv", "set", "--core", "150", "--max-clock", "2265", "--mem", "400", "--dry-run"]), 0)
+        self.assertEqual(cli.main(["uv", "reset", "--dry-run"]), 0)
+
+        with mock.patch("pwr.undervolt.is_admin", return_value=False):
+            with self.assertRaises(nvapi.NvApiError):
+                undervolt.apply_uv(150, 2265, 400, dry_run=False)
+            with self.assertRaises(nvapi.NvApiError):
+                undervolt.reset_uv(dry_run=False)
+
+    def test_monitor_summarize_and_persistence(self) -> None:
+        samples = [
+            {"util_pct": 5.0, "clock_gr_mhz": 300.0, "power_draw_w": 8.0, "temp_c": 35.0, "sw_power_cap": False, "hw_thermal_slowdown": False, "on_ac": True},
+            {"util_pct": 95.0, "clock_gr_mhz": 2250.0, "power_draw_w": 40.0, "temp_c": 65.0, "sw_power_cap": True, "hw_thermal_slowdown": False, "on_ac": True},
+            {"util_pct": 98.0, "clock_gr_mhz": 2250.0, "power_draw_w": 40.0, "temp_c": 67.0, "sw_power_cap": False, "hw_thermal_slowdown": False, "on_ac": True},
+        ]
+        summary = monitor.summarize_samples(samples, label="825mv", score=5000.0, min_util=50.0)
+        self.assertTrue(summary["filtered"])
+        self.assertEqual(summary["sample_count"], 2)
+        self.assertEqual(summary["avg_clock_mhz"], 2250.0)
+        self.assertEqual(summary["avg_power_w"], 40.0)
+        self.assertEqual(summary["mhz_per_watt"], 56.25)
+        self.assertEqual(summary["score_per_watt"], 125.0)
+        self.assertEqual(summary["power_cap_pct"], 50.0)
+        self.assertEqual(summary["max_temp_c"], 67.0)
+
+        idle_only = [{"util_pct": 5.0, "clock_gr_mhz": 300.0, "power_draw_w": 8.0, "temp_c": 35.0, "sw_power_cap": False, "hw_thermal_slowdown": False, "on_ac": True}]
+        idle_sum = monitor.summarize_samples(idle_only, label="idle", min_util=50.0)
+        self.assertFalse(idle_sum["filtered"])
+        self.assertEqual(idle_sum["sample_count"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_file = Path(tmp) / "runs.json"
+            monitor.save_run(summary, path=runs_file)
+            loaded = monitor.load_runs(path=runs_file)
+            self.assertEqual(len(loaded), 1)
+            table = monitor.format_compare_table(loaded)
+            self.assertIn("825mv", table)
+            self.assertIn("125.00", table)
+            self.assertTrue(monitor.clear_runs(path=runs_file))
+            self.assertFalse(monitor.clear_runs(path=runs_file))

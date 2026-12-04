@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 import ctypes
+import struct
 import subprocess
 
 NVAPI_SETTING_NOT_FOUND = -160
@@ -195,4 +196,191 @@ def get_gpu_telemetry() -> dict[str, object] | None:
         "util_pct": parts[5],
         "clock_gr_mhz": parts[6],
         "clock_mem_mhz": parts[7],
+    }
+
+
+_CLOCK_MASK_SIZE = 0x182C
+_VFP_CURVE_SIZE = 0x1C28
+_PSTATES20_SIZE = 0x1C94
+
+
+def _bind_gpu_api() -> tuple[_NvApi, dict[str, object]]:
+    api = _NvApi()
+    dll = ctypes.WinDLL("nvapi64.dll")
+    qi = dll.nvapi_QueryInterface
+    qi.argtypes = [ctypes.c_uint32]
+    qi.restype = ctypes.c_void_p
+
+    def bind(fid: int, restype: object, argtypes: list[object]) -> object:
+        addr = qi(fid)
+        if not addr:
+            raise NvApiError(f"Missing NVAPI function {hex(fid)}")
+        return ctypes.CFUNCTYPE(restype, *argtypes)(addr)
+
+    fns = {
+        "enum_gpus": bind(0xE5AC921F, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]),
+        "get_mask": bind(0x507B4B59, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),
+        "get_vfp": bind(0x21537AD4, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),
+        "get_pstates20": bind(0x6FF81213, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),
+        "set_pstates20": bind(0x0F4DAE6B, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),
+    }
+    return api, fns
+
+
+def _first_gpu_handle(api: _NvApi, fns: dict[str, object]) -> ctypes.c_void_p:
+    handles = (ctypes.c_void_p * 64)()
+    cnt = ctypes.c_uint32(0)
+    api.check(fns["enum_gpus"](handles, ctypes.byref(cnt)), "NvAPI_EnumPhysicalGPUs")
+    if cnt.value == 0 or not handles[0]:
+        raise NvApiError("No NVIDIA physical GPU found")
+    return ctypes.c_void_p(handles[0])
+
+
+def build_pstates20_set_buffer(core_mhz: int, mem_mhz: int) -> bytearray:
+    """Build an NV_GPU_PERF_PSTATES20_INFO_V1 buffer for P0 core/mem offsets."""
+    if not (-500 <= core_mhz <= 300):
+        raise ValueError(f"core_mhz must be between -500 and 300 (got {core_mhz})")
+    if not (-500 <= mem_mhz <= 1000):
+        raise ValueError(f"mem_mhz must be between -500 and 1000 (got {mem_mhz})")
+
+    buf = bytearray(_PSTATES20_SIZE)
+    version = _PSTATES20_SIZE | (1 << 16)
+    # Header: version, bIsEditable=0, numPstates=1, numClocks=2, numBaseVoltages=0
+    struct.pack_into("<5I", buf, 0, version, 0, 1, 2, 0)
+    # Pstate[0] at offset 20: pstateId=0 (P0), flags=0
+    struct.pack_into("<2I", buf, 20, 0, 0)
+    # Clock[0] at offset 28: domain=0 (GPU Core), type=1 (Delta), editable=1
+    struct.pack_into("<3I3i", buf, 28, 0, 1, 1, core_mhz * 1000, 0, 0)
+    # Clock[1] at offset 72: domain=4 (Memory), type=1 (Delta), editable=1
+    struct.pack_into("<3I3i", buf, 72, 4, 1, 1, mem_mhz * 1000, 0, 0)
+    return buf
+
+
+def get_vf_curve() -> list[dict[str, float | int]]:
+    """Read active V/F curve points [{index, mv, mhz}, ...] via NVAPI."""
+    api, fns = _bind_gpu_api()
+    api.check(api.initialize(), "NvAPI_Initialize")
+    try:
+        gpu = _first_gpu_handle(api, fns)
+        mask_buf = (ctypes.c_ubyte * _CLOCK_MASK_SIZE)()
+        ctypes.cast(mask_buf, ctypes.POINTER(ctypes.c_uint32))[0] = _CLOCK_MASK_SIZE | (1 << 16)
+        api.check(fns["get_mask"](gpu, mask_buf), "NvAPI_GPU_GetClockBoostMask")
+
+        vfp = (ctypes.c_ubyte * _VFP_CURVE_SIZE)()
+        ctypes.cast(vfp, ctypes.POINTER(ctypes.c_uint32))[0] = _VFP_CURVE_SIZE | (1 << 16)
+        for i in range(4, 36):
+            vfp[i] = mask_buf[i]
+        api.check(fns["get_vfp"](gpu, vfp), "NvAPI_GPU_GetVFPCurve")
+
+        dwords = struct.unpack(f"<{_VFP_CURVE_SIZE // 4}I", bytes(vfp))
+        pts: list[dict[str, float | int]] = []
+        for idx in range(255):
+            base = 17 + idx * 7
+            if base + 2 >= len(dwords):
+                break
+            freq_khz = dwords[base + 1]
+            volt_uv = dwords[base + 2]
+            if freq_khz or volt_uv:
+                pts.append({"index": idx, "mv": volt_uv / 1000.0, "mhz": int(round(freq_khz / 1000.0))})
+        return pts
+    finally:
+        api.unload()
+
+
+def get_pstates20_offsets() -> dict[str, int]:
+    """Read current P0 core and memory MHz offsets via NVAPI."""
+    api, fns = _bind_gpu_api()
+    api.check(api.initialize(), "NvAPI_Initialize")
+    try:
+        gpu = _first_gpu_handle(api, fns)
+        ps = (ctypes.c_ubyte * _PSTATES20_SIZE)()
+        ctypes.cast(ps, ctypes.POINTER(ctypes.c_uint32))[0] = _PSTATES20_SIZE | (1 << 16)
+        api.check(fns["get_pstates20"](gpu, ps), "NvAPI_GPU_GetPstates20")
+        raw = bytes(ps)
+        _, _, _, n_clk, _ = struct.unpack_from("<5I", raw, 0)
+        core_mhz = 0
+        mem_mhz = 0
+        for i in range(n_clk):
+            dom, _typ, _ed, val_khz, _mn, _mx = struct.unpack_from("<3I3i", raw, 28 + i * 44)
+            if dom == 0:
+                core_mhz = int(round(val_khz / 1000.0))
+            elif dom == 4:
+                mem_mhz = int(round(val_khz / 1000.0))
+        return {"core_mhz": core_mhz, "mem_mhz": mem_mhz}
+    finally:
+        api.unload()
+
+
+def set_pstates20_offsets(core_mhz: int, mem_mhz: int, dry_run: bool = False) -> list[str]:
+    """Apply P0 core and memory MHz offsets via NvAPI_GPU_SetPstates20."""
+    buf = build_pstates20_set_buffer(core_mhz, mem_mhz)
+    action = f"nvapi SetPstates20 core={core_mhz:+d} MHz, mem={mem_mhz:+d} MHz"
+    if dry_run:
+        return [action]
+
+    api, fns = _bind_gpu_api()
+    api.check(api.initialize(), "NvAPI_Initialize")
+    try:
+        gpu = _first_gpu_handle(api, fns)
+        c_buf = (ctypes.c_ubyte * _PSTATES20_SIZE).from_buffer(buf)
+        api.check(fns["set_pstates20"](gpu, c_buf), "NvAPI_GPU_SetPstates20")
+    finally:
+        api.unload()
+    return [action]
+
+
+def lock_gpu_clocks(max_mhz: int | None, min_mhz: int = 210, dry_run: bool = False) -> list[str]:
+    """Lock max GPU clock via nvidia-smi -lgc, or reset with -rgc when max_mhz is None."""
+    if max_mhz is None:
+        cmd = ["nvidia-smi", "-rgc"]
+        action = "nvidia-smi -rgc"
+    else:
+        if not (1000 <= max_mhz <= 2600):
+            raise ValueError(f"max_mhz must be between 1000 and 2600 (got {max_mhz})")
+        cmd = ["nvidia-smi", "-lgc", f"{min_mhz},{max_mhz}"]
+        action = f"nvidia-smi -lgc {min_mhz},{max_mhz}"
+
+    if dry_run:
+        return [action]
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+        raise NvApiError(f"{action} failed: {msg}")
+    return [action]
+
+
+def get_gpu_sample() -> dict[str, object] | None:
+    """Query numeric RTX GPU sample including throttle flags via nvidia-smi."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,pstate,power.draw,power.default_limit,temperature.gpu,utilization.gpu,clocks.gr,clocks.mem,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_thermal_slowdown",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+
+    parts = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
+    if len(parts) < 10:
+        return None
+
+    return {
+        "name": parts[0],
+        "pstate": parts[1],
+        "power_draw_w": float(parts[2]),
+        "power_limit_w": float(parts[3]),
+        "temp_c": float(parts[4]),
+        "util_pct": float(parts[5]),
+        "clock_gr_mhz": float(parts[6]),
+        "clock_mem_mhz": float(parts[7]),
+        "sw_power_cap": parts[8].lower() == "active",
+        "hw_thermal_slowdown": parts[9].lower() == "active",
     }

@@ -5,7 +5,7 @@ from dataclasses import asdict
 import json
 import sys
 
-from pwr import __version__, checks, gpu_apps, nvapi, powercfg, state
+from pwr import __version__, checks, gpu_apps, monitor, nvapi, powercfg, state, undervolt
 from pwr.profiles import (
     ASPM_LABELS,
     BOOST_LABELS,
@@ -196,6 +196,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = sub.add_parser("restore", help="Restore pre-tool baseline settings")
     p_res.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
 
+    p_uv = sub.add_parser("uv", help="Zero-install GPU undervolt & V/F curve tools")
+    uv_sub = p_uv.add_subparsers(dest="uv_command", required=True)
+    p_uv_curve = uv_sub.add_parser("curve", help="Show current offsets and stock V/F curve")
+    p_uv_curve.add_argument("--all", action="store_true", help="Show all V/F points (default >= 700 mV)")
+    p_uv_curve.add_argument("--json", action="store_true", help="Output as JSON")
+    for preset_name, preset_obj in undervolt.UV_PRESETS.items():
+        p_uv_pre = uv_sub.add_parser(
+            preset_name,
+            help=f"Apply {preset_name} UV ({preset_obj.core_mhz:+d} MHz, cap {preset_obj.max_clock_mhz} MHz, mem {preset_obj.mem_mhz:+d} MHz)",
+        )
+        p_uv_pre.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_uv_set = uv_sub.add_parser("set", help="Apply custom core/mem offsets and max clock cap")
+    p_uv_set.add_argument("--core", type=int, required=True, help="Core offset in MHz (-500..300)")
+    p_uv_set.add_argument("--max-clock", type=int, required=True, help="Max GPU clock in MHz (1000..2600)")
+    p_uv_set.add_argument("--mem", type=int, default=0, help="Memory offset in MHz (-500..1000)")
+    p_uv_set.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_uv_reset = uv_sub.add_parser("reset", help="Reset GPU clock cap and offsets to stock")
+    p_uv_reset.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+
+    p_mon = sub.add_parser("monitor", help="1 Hz GPU perf-per-watt logger and comparator")
+    p_mon.add_argument("--label", default="run", help="Label for this benchmark run")
+    p_mon.add_argument("--duration", type=float, default=None, help="Duration in seconds (default: until Ctrl+C)")
+    p_mon.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds")
+    p_mon.add_argument("--score", type=float, default=None, help="Benchmark score to compute Score/W")
+    p_mon.add_argument("--min-util", type=float, default=50.0, help="Minimum GPU util%% for active-load average")
+    p_mon.add_argument("--save", action="store_true", help="Save run summary to ~/.pwr/runs.json")
+    p_mon.add_argument("--compare", action="store_true", help="Compare saved runs sorted by efficiency")
+    p_mon.add_argument("--clear", action="store_true", help="Clear saved runs")
+    p_mon.add_argument("--json", action="store_true", help="Output as JSON")
+
     return parser
 
 
@@ -288,6 +318,69 @@ def main(argv: list[str] | None = None) -> int:
                 print("\n".join(actions))
             else:
                 print("Restored baseline power and NVIDIA DRS settings.")
+            return 0
+
+        if cmd == "uv":
+            if args.uv_command == "curve":
+                offsets = nvapi.get_pstates20_offsets()
+                pts = nvapi.get_vf_curve()
+                shown = pts if args.all else [p for p in pts if p["mv"] >= 700.0]
+                if args.json:
+                    print(json.dumps({"offsets": offsets, "points": shown}, indent=2))
+                else:
+                    print(f"Current Offsets: Core {offsets['core_mhz']:+d} MHz | Memory {offsets['mem_mhz']:+d} MHz")
+                    print(f"V/F Curve Points ({len(shown)}/{len(pts)}):")
+                    for p in shown:
+                        print(f"  #{p['index']:3d}: {p['mv']:6.1f} mV -> {p['mhz']:4d} MHz")
+                return 0
+            if args.uv_command in undervolt.UV_PRESETS:
+                preset = undervolt.UV_PRESETS[args.uv_command]
+                actions = undervolt.apply_uv(
+                    preset.core_mhz,
+                    preset.max_clock_mhz,
+                    preset.mem_mhz,
+                    dry_run=args.dry_run,
+                )
+                print("\n".join(actions) if args.dry_run else f"Applied '{preset.name}' undervolt (~{preset.target_mv} mV).")
+                return 0
+            if args.uv_command == "set":
+                actions = undervolt.apply_uv(
+                    args.core,
+                    args.max_clock,
+                    args.mem,
+                    dry_run=args.dry_run,
+                )
+                print("\n".join(actions) if args.dry_run else "Applied custom undervolt.")
+                return 0
+            if args.uv_command == "reset":
+                actions = undervolt.reset_uv(dry_run=args.dry_run)
+                print("\n".join(actions) if args.dry_run else "Reset GPU clock lock and offsets to stock.")
+                return 0
+
+        if cmd == "monitor":
+            if args.clear:
+                removed = monitor.clear_runs()
+                print("Cleared saved monitor runs." if removed else "No saved monitor runs to clear.")
+                return 0
+            if args.compare:
+                runs = monitor.load_runs()
+                if args.json:
+                    print(json.dumps(runs, indent=2))
+                else:
+                    print(monitor.format_compare_table(runs))
+                return 0
+            summary = monitor.record_run(
+                label=args.label,
+                duration=args.duration,
+                interval=args.interval,
+                score=args.score,
+                save=args.save,
+                min_util=args.min_util,
+            )
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(monitor.format_summary(summary))
             return 0
 
     except (powercfg.PowerCfgError, nvapi.NvApiError, RuntimeError, FileNotFoundError, ValueError) as exc:

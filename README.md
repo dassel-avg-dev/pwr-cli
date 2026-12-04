@@ -35,6 +35,11 @@ python -m pip install --no-build-isolation -e .
 | `pwr app list` | List per-app Windows DirectX GPU preferences |
 | `pwr app add <exe> [--gpu dgpu\|igpu\|auto]` | Pin an executable to a GPU (defaults to `dgpu`) |
 | `pwr app remove <exe>` | Remove an executable's explicit GPU preference |
+| `pwr uv curve [--all] [--json]` | Show current GPU core/mem offsets and stock V/F curve |
+| `pwr uv <battery\|efficient\|max>` | Apply zero-install GPU undervolt preset (requires Admin) |
+| `pwr uv set --core MHz --max-clock MHz [--mem MHz]` | Apply custom GPU offsets and max clock cap (requires Admin) |
+| `pwr uv reset` | Reset GPU clock lock and offsets to stock (requires Admin) |
+| `pwr monitor [--label NAME] [--duration SEC] [--score NUM] [--save]` | Log 1 Hz GPU perf-per-watt telemetry (`--compare` to rank runs) |
 | `pwr restore` | Revert to the pre-tool baseline (`~/.pwr/baseline.json`) |
 
 > Add `--dry-run` to `low`, `balance`, `performance`, `cpu`, `gpu`, or `restore` to preview changes without applying them.
