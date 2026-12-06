@@ -1,4 +1,4 @@
-# `pwr` — CPU & Dedicated GPU Power Configuration CLI
+# `pwr` CPU & Dedicated GPU Power Configuration CLI
 
 Zero-dependency Windows CLI for controlling **CPU and NVIDIA dGPU** power profiles (`low`, `balance`, `performance`) on **AC and battery**, keeping workloads on the dedicated RTX GPU without disabling the integrated GPU.
 
