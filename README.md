@@ -41,8 +41,28 @@ python -m pip install --no-build-isolation -e .
 | `pwr uv reset` | Reset GPU clock lock and offsets to stock (requires Admin) |
 | `pwr monitor [--label NAME] [--duration SEC] [--score NUM] [--save]` | Log 1 Hz GPU perf-per-watt telemetry (`--compare` to rank runs) |
 | `pwr restore` | Revert to the pre-tool baseline (`~/.pwr/baseline.json`) |
+| `pwr save [--show \| --clear]` | Save current profile & last tested UV config to `~/.pwr/saved.json` (or show/clear it) |
+| `pwr apply [--skip-uv] [--dry-run]` | Re-apply saved profile and UV config from `~/.pwr/saved.json` |
+| `pwr autostart install [--delay 15]` | Register Windows Task Scheduler job (`pwr-autostart`, Admin) for Logon, Modern Standby wake (Event 507), and Hibernate wake (Event 1) |
+| `pwr autostart status \| uninstall \| clear-fuse` | Check autostart status/logs, remove task, or clear a tripped UV crash fuse |
 
-> Add `--dry-run` to `low`, `balance`, `performance`, `cpu`, `gpu`, or `restore` to preview changes without applying them.
+> Add `--dry-run` to `low`, `balance`, `performance`, `cpu`, `gpu`, `uv`, `restore`, `apply`, or `autostart install`/`uninstall` to preview changes without applying them. Add `--save` to any profile (`low`, `balance`, `performance`, `cpu`, `gpu`), `uv`, or `restore` command to explicitly persist it to `~/.pwr/saved.json`.
+
+### Startup Persistence & Crash Fuse
+
+```powershell
+# Run once in an Administrator PowerShell:
+pwr autostart install
+pwr performance --save
+pwr uv efficient --save
+pwr autostart status
+```
+
+| Mechanism | Behavior |
+| --- | --- |
+| **Explicit save only** | Settings are only persisted when you pass `--save` or run `pwr save`, keeping experimental UV runs out of startup. |
+| **Task triggers** | Runs silently via `pythonw.exe` on both AC and battery on Logon (`+15s`), Modern Standby wake (Event `507`, `+5s`), and Hibernate wake (Event `1`, `+5s`). |
+| **Crash fuse** | Writes `~/.pwr/uv.pending` for 10s while applying startup UV; if the system crashes before it clears, the next boot skips UV (still applying CPU/GPU profiles) and logs to `~/.pwr/autostart.log` until you run `pwr autostart clear-fuse` or manual `pwr apply`. |
 
 ## Constraints & Machine Compatibility
 

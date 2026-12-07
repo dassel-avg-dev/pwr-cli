@@ -52,12 +52,17 @@ def apply_uv(
     max_clock_mhz: int,
     mem_mhz: int = 0,
     dry_run: bool = False,
+    preset_name: str | None = None,
 ) -> list[str]:
     """Apply core/mem offsets and max clock cap."""
     if not dry_run and not is_admin():
         raise nvapi.NvApiError("Undervolt changes require an Administrator terminal.")
     actions = nvapi.set_pstates20_offsets(core_mhz, mem_mhz, dry_run=dry_run)
     actions.extend(nvapi.lock_gpu_clocks(max_clock_mhz, dry_run=dry_run))
+    if not dry_run:
+        from pwr import autostart
+
+        autostart.save_last_uv(core_mhz, max_clock_mhz, mem_mhz, preset=preset_name)
     return actions
 
 
@@ -67,4 +72,8 @@ def reset_uv(dry_run: bool = False) -> list[str]:
         raise nvapi.NvApiError("Resetting undervolt settings requires an Administrator terminal.")
     actions = nvapi.lock_gpu_clocks(None, dry_run=dry_run)
     actions.extend(nvapi.set_pstates20_offsets(0, 0, dry_run=dry_run))
+    if not dry_run:
+        from pwr import autostart
+
+        autostart.clear_last_uv()
     return actions

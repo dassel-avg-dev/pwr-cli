@@ -5,7 +5,7 @@ from dataclasses import asdict
 import json
 import sys
 
-from pwr import __version__, checks, gpu_apps, monitor, nvapi, powercfg, state, undervolt
+from pwr import __version__, autostart, checks, gpu_apps, monitor, nvapi, powercfg, state, undervolt
 from pwr.profiles import (
     ASPM_LABELS,
     BOOST_LABELS,
@@ -102,6 +102,8 @@ def _collect_status() -> dict[str, object]:
         },
         "telemetry": telemetry,
         "baseline_saved": state.BASELINE_PATH.exists(),
+        "saved": autostart.load_saved(),
+        "fuse_tripped": autostart.is_fuse_tripped(),
     }
 
 
@@ -116,6 +118,9 @@ def _print_status(data: dict[str, object]) -> None:
     print(f"Power Source : {src} ({pct}) | Energy Saver: {saver}")
     print(f"Active State : CPU={data['cpu_profile']} | GPU={data['gpu_profile']} | Overlay={data['overlay_label']}")
     print(f"Baseline     : {'saved' if data['baseline_saved'] else 'not yet captured'}")
+    print(f"Saved Config : {autostart.format_saved_summary(data.get('saved'))}")
+    if data.get("fuse_tripped"):
+        print("WARNING      : Crash fuse tripped (uv.pending exists) — autostart UV is paused. Run 'pwr autostart clear-fuse'.")
     print("")
     print("CPU (AC / DC):")
     print(f"  Min / Max State : {pc['proc_min']['ac']}% / {pc['proc_min']['dc']}%  ->  {pc['proc_max']['ac']}% / {pc['proc_max']['dc']}%")
@@ -140,6 +145,30 @@ def _print_status(data: dict[str, object]) -> None:
             f"  P-State {tel['pstate']} | {tel['power_draw_w']}W / {tel['power_limit_w']}W | "
             f"{tel['temp_c']}C | Util {tel['util_pct']}% | Clocks {tel['clock_gr_mhz']}/{tel['clock_mem_mhz']} MHz"
         )
+
+
+def _print_autostart_status(info: dict[str, object]) -> None:
+    installed = bool(info["installed"])
+    task_info = info.get("task_info") or {}
+    state_str = info.get("status") or ("Installed" if installed else "Not installed")
+    print(f"Task Name    : {info['task_name']}")
+    print(f"Task Status  : {state_str}")
+    if installed and isinstance(task_info, dict) and task_info.get("Next Run Time"):
+        print(f"Next Run     : {task_info['Next Run Time']}")
+    print(f"Saved Config : {autostart.format_saved_summary(info.get('saved'))}")
+    fuse = (
+        "TRIPPED (uv.pending exists — run 'pwr autostart clear-fuse')"
+        if info.get("fuse_tripped")
+        else "OK (clear)"
+    )
+    print(f"Crash Fuse   : {fuse}")
+    recent = info.get("recent_log") or []
+    if recent:
+        print("Recent Log:")
+        for line in recent:
+            print(f"  {line}")
+    else:
+        print("Recent Log   : (empty)")
 
 
 def _print_checks(results: list[checks.CheckResult]) -> None:
@@ -175,14 +204,17 @@ def build_parser() -> argparse.ArgumentParser:
     for prof in ("low", "balance", "performance"):
         p_prof = sub.add_parser(prof, help=f"Set both CPU and dGPU to '{prof}'")
         p_prof.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+        p_prof.add_argument("--save", action="store_true", help="Save this profile to ~/.pwr/saved.json")
 
     p_cpu = sub.add_parser("cpu", help="Set CPU power profile only")
     p_cpu.add_argument("profile", choices=tuple(CPU_PROFILES.keys()))
     p_cpu.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_cpu.add_argument("--save", action="store_true", help="Save this CPU profile to ~/.pwr/saved.json")
 
     p_gpu = sub.add_parser("gpu", help="Set dGPU power profile only")
     p_gpu.add_argument("profile", choices=tuple(GPU_PROFILES.keys()))
     p_gpu.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_gpu.add_argument("--save", action="store_true", help="Save this GPU profile to ~/.pwr/saved.json")
 
     p_app = sub.add_parser("app", help="Manage per-app Windows DirectX GPU preferences")
     app_sub = p_app.add_subparsers(dest="app_command", required=True)
@@ -195,6 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_res = sub.add_parser("restore", help="Restore pre-tool baseline settings")
     p_res.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_res.add_argument("--save", action="store_true", help="Also clear ~/.pwr/saved.json")
 
     p_uv = sub.add_parser("uv", help="Zero-install GPU undervolt & V/F curve tools")
     uv_sub = p_uv.add_subparsers(dest="uv_command", required=True)
@@ -207,13 +240,38 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"Apply {preset_name} UV ({preset_obj.core_mhz:+d} MHz, cap {preset_obj.max_clock_mhz} MHz, mem {preset_obj.mem_mhz:+d} MHz)",
         )
         p_uv_pre.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+        p_uv_pre.add_argument("--save", action="store_true", help="Save this undervolt to ~/.pwr/saved.json")
     p_uv_set = uv_sub.add_parser("set", help="Apply custom core/mem offsets and max clock cap")
     p_uv_set.add_argument("--core", type=int, required=True, help="Core offset in MHz (-500..300)")
     p_uv_set.add_argument("--max-clock", type=int, required=True, help="Max GPU clock in MHz (1000..2600)")
     p_uv_set.add_argument("--mem", type=int, default=0, help="Memory offset in MHz (-500..1000)")
     p_uv_set.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_uv_set.add_argument("--save", action="store_true", help="Save this undervolt to ~/.pwr/saved.json")
     p_uv_reset = uv_sub.add_parser("reset", help="Reset GPU clock cap and offsets to stock")
     p_uv_reset.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+    p_uv_reset.add_argument("--save", action="store_true", help="Also clear saved undervolt in ~/.pwr/saved.json")
+
+    p_save = sub.add_parser("save", help="Snapshot, inspect, or clear ~/.pwr/saved.json")
+    save_grp = p_save.add_mutually_exclusive_group()
+    save_grp.add_argument("--show", action="store_true", help="Show saved configuration")
+    save_grp.add_argument("--clear", action="store_true", help="Clear ~/.pwr/saved.json")
+
+    p_apply = sub.add_parser("apply", help="Apply saved configuration from ~/.pwr/saved.json")
+    p_apply.add_argument("--autostart", action="store_true", help="Run in autostart mode with crash-fuse protection")
+    p_apply.add_argument("--skip-uv", action="store_true", help="Apply CPU/GPU profiles only, skipping GPU undervolt")
+    p_apply.add_argument("--fuse-wait", type=float, default=10.0, help="Seconds to wait before clearing crash fuse")
+    p_apply.add_argument("--dry-run", action="store_true", help="Print planned changes without applying")
+
+    p_auto = sub.add_parser("autostart", help="Manage Windows Task Scheduler autostart and crash fuse")
+    auto_sub = p_auto.add_subparsers(dest="autostart_command", required=True)
+    p_auto_install = auto_sub.add_parser("install", help="Install pwr-autostart scheduled task")
+    p_auto_install.add_argument("--delay", type=int, default=15, help="Logon trigger delay in seconds (default: 15)")
+    p_auto_install.add_argument("--dry-run", action="store_true", help="Print Task Scheduler XML without registering")
+    p_auto_uninstall = auto_sub.add_parser("uninstall", help="Uninstall pwr-autostart scheduled task")
+    p_auto_uninstall.add_argument("--dry-run", action="store_true", help="Print planned schtasks command without removing")
+    p_auto_status = auto_sub.add_parser("status", help="Show scheduled task, saved config, fuse, and log status")
+    p_auto_status.add_argument("--json", action="store_true", help="Output as JSON")
+    auto_sub.add_parser("clear-fuse", help="Clear tripped crash fuse (~/.pwr/uv.pending)")
 
     p_mon = sub.add_parser("monitor", help="1 Hz GPU perf-per-watt logger and comparator")
     p_mon.add_argument("--label", default="run", help="Label for this benchmark run")
@@ -265,30 +323,54 @@ def main(argv: list[str] | None = None) -> int:
                 state.ensure_baseline()
             actions = _apply_cpu_profile(cmd, dry_run=args.dry_run)
             actions.extend(_apply_gpu_profile(cmd, dry_run=args.dry_run))
+            if args.save:
+                if args.dry_run:
+                    actions.append(f"save {autostart.SAVED_PATH}: cpu_profile={cmd}, gpu_profile={cmd}")
+                else:
+                    autostart.update_saved(cpu_profile=cmd, gpu_profile=cmd)
             if args.dry_run:
                 print("\n".join(actions))
             else:
-                print(f"Applied '{cmd}' profile to CPU and dGPU (AC & Battery).")
+                msg = f"Applied '{cmd}' profile to CPU and dGPU (AC & Battery)."
+                if args.save:
+                    msg += f" Saved to {autostart.SAVED_PATH}."
+                print(msg)
             return 0
 
         if cmd == "cpu":
             if not args.dry_run:
                 state.ensure_baseline()
             actions = _apply_cpu_profile(args.profile, dry_run=args.dry_run)
+            if args.save:
+                if args.dry_run:
+                    actions.append(f"save {autostart.SAVED_PATH}: cpu_profile={args.profile}")
+                else:
+                    autostart.update_saved(cpu_profile=args.profile)
             if args.dry_run:
                 print("\n".join(actions))
             else:
-                print(f"Applied CPU '{args.profile}' profile (AC & Battery).")
+                msg = f"Applied CPU '{args.profile}' profile (AC & Battery)."
+                if args.save:
+                    msg += f" Saved to {autostart.SAVED_PATH}."
+                print(msg)
             return 0
 
         if cmd == "gpu":
             if not args.dry_run:
                 state.ensure_baseline()
             actions = _apply_gpu_profile(args.profile, dry_run=args.dry_run)
+            if args.save:
+                if args.dry_run:
+                    actions.append(f"save {autostart.SAVED_PATH}: gpu_profile={args.profile}")
+                else:
+                    autostart.update_saved(gpu_profile=args.profile)
             if args.dry_run:
                 print("\n".join(actions))
             else:
-                print(f"Applied dGPU '{args.profile}' profile (AC & Battery).")
+                msg = f"Applied dGPU '{args.profile}' profile (AC & Battery)."
+                if args.save:
+                    msg += f" Saved to {autostart.SAVED_PATH}."
+                print(msg)
             return 0
 
         if cmd == "app":
@@ -314,10 +396,18 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd == "restore":
             actions = state.restore_baseline(dry_run=args.dry_run)
+            if args.save:
+                if args.dry_run:
+                    actions.append(f"clear {autostart.SAVED_PATH}")
+                else:
+                    autostart.clear_saved()
             if args.dry_run:
                 print("\n".join(actions))
             else:
-                print("Restored baseline power and NVIDIA DRS settings.")
+                msg = "Restored baseline power and NVIDIA DRS settings."
+                if args.save:
+                    msg += f" Cleared {autostart.SAVED_PATH}."
+                print(msg)
             return 0
 
         if cmd == "uv":
@@ -340,8 +430,30 @@ def main(argv: list[str] | None = None) -> int:
                     preset.max_clock_mhz,
                     preset.mem_mhz,
                     dry_run=args.dry_run,
+                    preset_name=preset.name,
                 )
-                print("\n".join(actions) if args.dry_run else f"Applied '{preset.name}' undervolt (~{preset.target_mv} mV).")
+                if args.save:
+                    if args.dry_run:
+                        actions.append(
+                            f"save {autostart.SAVED_PATH}: uv={preset.name} "
+                            f"({preset.core_mhz:+d}/{preset.max_clock_mhz}/{preset.mem_mhz:+d} MHz)"
+                        )
+                    else:
+                        autostart.update_saved(
+                            uv={
+                                "core_mhz": preset.core_mhz,
+                                "max_clock_mhz": preset.max_clock_mhz,
+                                "mem_mhz": preset.mem_mhz,
+                                "preset": preset.name,
+                            }
+                        )
+                if args.dry_run:
+                    print("\n".join(actions))
+                else:
+                    msg = f"Applied '{preset.name}' undervolt (~{preset.target_mv} mV)."
+                    if args.save:
+                        msg += f" Saved to {autostart.SAVED_PATH}."
+                    print(msg)
                 return 0
             if args.uv_command == "set":
                 actions = undervolt.apply_uv(
@@ -350,11 +462,119 @@ def main(argv: list[str] | None = None) -> int:
                     args.mem,
                     dry_run=args.dry_run,
                 )
-                print("\n".join(actions) if args.dry_run else "Applied custom undervolt.")
+                if args.save:
+                    if args.dry_run:
+                        actions.append(
+                            f"save {autostart.SAVED_PATH}: uv={args.core:+d}/{args.max_clock}/{args.mem:+d} MHz"
+                        )
+                    else:
+                        autostart.update_saved(
+                            uv={
+                                "core_mhz": args.core,
+                                "max_clock_mhz": args.max_clock,
+                                "mem_mhz": args.mem,
+                                "preset": None,
+                            }
+                        )
+                if args.dry_run:
+                    print("\n".join(actions))
+                else:
+                    msg = "Applied custom undervolt."
+                    if args.save:
+                        msg += f" Saved to {autostart.SAVED_PATH}."
+                    print(msg)
                 return 0
             if args.uv_command == "reset":
                 actions = undervolt.reset_uv(dry_run=args.dry_run)
-                print("\n".join(actions) if args.dry_run else "Reset GPU clock lock and offsets to stock.")
+                if args.save:
+                    if args.dry_run:
+                        actions.append(f"save {autostart.SAVED_PATH}: clear uv")
+                    else:
+                        autostart.update_saved(uv=None)
+                if args.dry_run:
+                    print("\n".join(actions))
+                else:
+                    msg = "Reset GPU clock lock and offsets to stock."
+                    if args.save:
+                        msg += f" Cleared UV in {autostart.SAVED_PATH}."
+                    print(msg)
+                return 0
+
+        if cmd == "save":
+            if args.show:
+                saved = autostart.load_saved()
+                if saved is None:
+                    print("No saved configuration.")
+                else:
+                    print(json.dumps(saved, indent=2))
+                return 0
+            if args.clear:
+                removed = autostart.clear_saved()
+                print("Cleared saved configuration." if removed else "No saved configuration to clear.")
+                return 0
+            pwr_vals = {
+                name: powercfg.query_setting(subgroup, setting)
+                for name, (subgroup, setting) in TRACKED_POWERCFG_SETTINGS.items()
+            }
+            overlay_guid = powercfg.get_overlay_guid()
+            drs_vals = nvapi.get_drs_settings(TRACKED_DRS_IDS)
+            cpu_prof = detect_cpu_profile(pwr_vals, overlay_guid)
+            gpu_prof = detect_gpu_profile(pwr_vals, drs_vals)
+            saved = autostart.snapshot_current_to_saved(cpu_prof, gpu_prof)
+            print(f"Saved configuration ({autostart.format_saved_summary(saved)}) to {autostart.SAVED_PATH}.")
+            return 0
+
+        if cmd == "apply":
+            if not args.dry_run:
+                saved_preview = autostart.load_saved()
+                if saved_preview and (saved_preview.get("cpu_profile") or saved_preview.get("gpu_profile")):
+                    state.ensure_baseline()
+            result = autostart.apply_saved(
+                _apply_cpu_profile,
+                _apply_gpu_profile,
+                autostart=args.autostart,
+                skip_uv=args.skip_uv,
+                fuse_wait=args.fuse_wait,
+                dry_run=args.dry_run,
+            )
+            if args.dry_run:
+                print("\n".join(result["actions"]))
+            else:
+                summary = autostart.format_saved_summary(
+                    {
+                        "cpu_profile": result["cpu_profile"],
+                        "gpu_profile": result["gpu_profile"],
+                        "uv": result["uv"] if result["uv_applied"] else None,
+                    }
+                )
+                if result["uv_skipped_fuse"]:
+                    print(
+                        f"Applied {summary}. WARNING: Crash fuse tripped (uv.pending exists) — "
+                        "skipped GPU undervolt. Run 'pwr autostart clear-fuse' once stable."
+                    )
+                elif result["uv_skipped_flag"]:
+                    print(f"Applied {summary} (GPU undervolt skipped via --skip-uv).")
+                else:
+                    print(f"Applied saved configuration: {summary}.")
+            return 0
+
+        if cmd == "autostart":
+            if args.autostart_command == "install":
+                print(autostart.install_task(delay_sec=args.delay, dry_run=args.dry_run))
+                return 0
+            if args.autostart_command == "uninstall":
+                print(autostart.uninstall_task(dry_run=args.dry_run))
+                return 0
+            if args.autostart_command == "status":
+                info = autostart.task_status()
+                if args.json:
+                    print(json.dumps(info, indent=2))
+                else:
+                    _print_autostart_status(info)
+                return 0
+            if args.autostart_command == "clear-fuse":
+                cleared = autostart.clear_fuse()
+                print("Cleared crash fuse (uv.pending)." if cleared else "No crash fuse active.")
                 return 0
 
         if cmd == "monitor":
