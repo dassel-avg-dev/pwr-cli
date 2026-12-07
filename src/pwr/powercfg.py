@@ -51,12 +51,16 @@ def guid_to_uuid(guid: GUID) -> str:
     return str(uuid.UUID(bytes_le=raw))
 
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _run_powercfg(args: list[str]) -> str:
     proc = subprocess.run(
         ["powercfg", *args],
         capture_output=True,
         text=True,
         check=False,
+        creationflags=_CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"

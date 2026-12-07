@@ -165,6 +165,9 @@ def apply_drs_settings(updates: dict[int, int | None], dry_run: bool = False) ->
     return actions
 
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def get_gpu_telemetry() -> dict[str, object] | None:
     """Query live RTX GPU telemetry via nvidia-smi, or None if unavailable."""
     try:
@@ -177,6 +180,7 @@ def get_gpu_telemetry() -> dict[str, object] | None:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=_CREATE_NO_WINDOW,
         )
     except OSError:
         return None
@@ -343,7 +347,13 @@ def lock_gpu_clocks(max_mhz: int | None, min_mhz: int = 210, dry_run: bool = Fal
     if dry_run:
         return [action]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_CREATE_NO_WINDOW,
+    )
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
         raise NvApiError(f"{action} failed: {msg}")
@@ -362,6 +372,7 @@ def get_gpu_sample() -> dict[str, object] | None:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=_CREATE_NO_WINDOW,
         )
     except OSError:
         return None

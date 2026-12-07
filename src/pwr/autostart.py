@@ -475,6 +475,7 @@ def install_task(delay_sec: int = 15, dry_run: bool = False) -> str:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
@@ -499,6 +500,7 @@ def uninstall_task(dry_run: bool = False) -> str:
         capture_output=True,
         text=True,
         check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
@@ -526,6 +528,7 @@ def task_status(
             capture_output=True,
             text=True,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         raw_output = (proc.stdout or proc.stderr).strip()
         if proc.returncode == 0:

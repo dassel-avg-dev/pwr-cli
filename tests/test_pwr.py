@@ -780,5 +780,35 @@ class TestAutostart(unittest.TestCase):
             self.assertFalse(saved_path.exists())
 
 
+class TestNoWindowSubprocess(unittest.TestCase):
+    def test_subprocess_calls_pass_create_no_window(self) -> None:
+        import subprocess
+        from pwr import autostart
+
+        expected = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ok_proc = mock.Mock(returncode=0, stdout="", stderr="")
+        sample_proc = mock.Mock(
+            returncode=0,
+            stdout="RTX 4050, P0, 40.0, 50.0, 65.0, 95.0, 2265, 7001, Not Active, Not Active\n",
+            stderr="",
+        )
+
+        with mock.patch("pwr.powercfg.subprocess.run", return_value=ok_proc) as m_pwr:
+            powercfg._run_powercfg(["/getactivescheme"])
+            self.assertEqual(m_pwr.call_args.kwargs.get("creationflags"), expected)
+
+        with mock.patch("pwr.nvapi.subprocess.run", return_value=ok_proc) as m_lock:
+            nvapi.lock_gpu_clocks(2265, dry_run=False)
+            self.assertEqual(m_lock.call_args.kwargs.get("creationflags"), expected)
+
+        with mock.patch("pwr.nvapi.subprocess.run", return_value=sample_proc) as m_sample:
+            nvapi.get_gpu_sample()
+            self.assertEqual(m_sample.call_args.kwargs.get("creationflags"), expected)
+
+        with mock.patch("pwr.autostart.subprocess.run", return_value=ok_proc) as m_task:
+            autostart.task_status()
+            self.assertEqual(m_task.call_args.kwargs.get("creationflags"), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
